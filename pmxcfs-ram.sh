@@ -7,6 +7,7 @@
 # eliminate the I/O operations of pmxcfs process by storing its data in RAM instead of
 # on your HDD/SSD
 # Author: Agustin Santiago Isasmendi
+# Contributor: Nicholas Knowlton
 # Email: isasmendi.agus@gmail.com
 #
 # License:
@@ -14,6 +15,7 @@
 #
 # Copyright (c) 2023
 # Agustin Santiago Isasmendi
+# Contributor: Nicholas Knowlton (2026)
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -44,14 +46,20 @@ PVE_CLUSTER_SERVICE_NAME="pve-cluster.service"
 VARLIBDIR_PATH="/var/lib/pve-cluster" # Path to the Proxmox directory. For more information, see https://github.com/proxmox/pve-cluster/blob/master/data/src/cfs-utils.h#L34
 #
 # PROXMOX DIRECTORY IN RAM PATH
-VARLIBDIR_RAM_PATH="/dev/shm/pve-cluster-ram" # Path to the Proxmox directory stored in RAM.
+VARLIBDIR_RAM_PATH="/var/lib/pve-cluster-ram" # Path to the Proxmox directory stored in RAM.
+#
+# ZRAM CONFIGURATION
+# Uses a compressed block device in RAM for the pmxcfs data.
+ZRAM_SIZE_MB=512
+ZRAM_COMP_ALGO="zstd"
+ZRAM_DEVICE=""
 #
 # PERSISTENCY PATH
 # When the service is shut down or when the timeout specified by PERSISTENCY_TIMEOUT is reached, the data stored in RAM is written to disk at the location specified below.
 # Only modify this location before starting the service for the first time!
 VARLIBDIR_PERSISTENT_PATH="/var/lib/pve-cluster-persistent"
 #
-# PERSISTENCY TIMEOUT IN SECONDS
+# BACKUP FREQUENCY (PERSISTENCY TIMEOUT) IN SECONDS
 # After this amount of time (specified in seconds), the data stored in RAM will be written to disk.
 # If you want to persist the PVE config only at shutdown time, set this option to 0
 PERSISTENCY_TIMEOUT=3600
@@ -69,10 +77,12 @@ FALSE=0
 function is_mounted () {
 	local IS_MOUNTED=$(awk '$2 == '\""$1"\"\ '{print $2}' /proc/mounts)
 
-	if [[ ! -z "$IS_MOUNTED" ]] ; then
+	# If the mountpoint exists in /proc/mounts, return TRUE; otherwise FALSE.
+	if [[ -n "$IS_MOUNTED" ]] ; then
 		echo TRUE
+	else
+		echo FALSE
 	fi
-	echo FALSE
 }
 
 function is_service_running () {
@@ -90,6 +100,25 @@ function persist_data () {
 	#Write data stored in RAM to disk
 	rm "$VARLIBDIR_PERSISTENT_PATH"/*
 	cp -r "$VARLIBDIR_RAM_PATH"/* "$VARLIBDIR_PERSISTENT_PATH"
+}
+
+function setup_zram () {
+	modprobe zram || ( echo "Cannot load zram module. Exit" ; exit 1)
+	ZRAM_DEVICE=$(zramctl --find --size "${ZRAM_SIZE_MB}M" --algorithm "$ZRAM_COMP_ALGO") || ( echo "Cannot allocate zram device. Exit" ; exit 1 )
+	mkfs.ext4 -q "$ZRAM_DEVICE" || ( echo "Cannot format zram device. Exit" ; exit 1 )
+	mount "$ZRAM_DEVICE" "$VARLIBDIR_RAM_PATH" || ( echo "Cannot mount zram device. Exit" ; exit 1 )
+}
+
+function cleanup_zram () {
+	if mountpoint -q "$VARLIBDIR_RAM_PATH" ; then
+		umount "$VARLIBDIR_RAM_PATH"
+	fi
+	if [[ -n "$ZRAM_DEVICE" ]] ; then
+		zramctl --reset "$ZRAM_DEVICE"
+	fi
+	if [[ -d $VARLIBDIR_RAM_PATH ]] ; then
+		rmdir "$VARLIBDIR_RAM_PATH"
+	fi
 }
 
 
@@ -112,12 +141,12 @@ function run_loop() {
 
 function start () {
 
-	mount=$(is_mounted "$VARLIBDIR")
+	mount=$(is_mounted "$VARLIBDIR_PATH")
 	cluster_running=$(is_service_running "$PVE_CLUSTER_SERVICE_NAME")
 
 	echo "Checking conditions to start the service"
 	if [[ $mount == TRUE ]] ; then
-		echo "Cannot start service, "$VARLIBDIR" already mounted. Exit"
+		echo "Cannot start service, "$VARLIBDIR_PATH" already mounted. Exit"
 		exit 1
 	fi
 
@@ -145,6 +174,7 @@ function start () {
 	mkdir "$VARLIBDIR_RAM_PATH" || ( echo "Cannot create in RAM directory. Exit" ; exit 1)
 
 	echo "Copying PVE config from "$VARLIBDIR_PERSISTENT_PATH" to RAM"
+	setup_zram
 	cp -r "$VARLIBDIR_PERSISTENT_PATH"/* "$VARLIBDIR_RAM_PATH"
 
 	echo "Mounting RAM folder to $VARLIBDIR_PATH"
@@ -166,6 +196,12 @@ function stop () {
 	#Save latest data
 	persist_data
 
+	if mountpoint -q "$VARLIBDIR_PATH" ; then
+		umount "$VARLIBDIR_PATH"
+	fi
+
+	cleanup_zram
+
 	#Stop myself and the loop
 	exit 0
 
@@ -174,4 +210,3 @@ function stop () {
 
 trap stop SIGTERM
 start
-
